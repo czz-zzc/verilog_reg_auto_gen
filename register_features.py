@@ -106,9 +106,13 @@ def info_feature_text(value):
     return split_info(value)[0]
 
 
-def parse_comb_group(value):
+def parse_comb_group(value, default_group=None):
     """Read a named wide-field group from the feature portion of Info."""
-    groups = COMB_MARKER.findall(info_feature_text(value))
+    feature_text = info_feature_text(value)
+    groups = COMB_MARKER.findall(feature_text)
+    if default_group is not None:
+        bare = re.findall(rf'{INFO_BOUNDARY}comb(?=$|[{INFO_SEPARATORS}])', feature_text, re.IGNORECASE)
+        groups.extend(default_group for _ in bare)
     if not groups:
         return None
     if len(groups) != 1 or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', groups[0]):

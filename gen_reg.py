@@ -6,6 +6,7 @@
 #########################################################################################
 
 import openpyxl
+from copy import copy
 import re
 from datetime import datetime
 import argparse
@@ -14,7 +15,7 @@ import sys
 from register_features import (SOFTWARE_WRITABLE, SUPPORTED_ACCESS, VERSION_FIELD_BITS, normalize_access,
                                parse_comb_group, parse_info_features, parse_interrupt_group,
                                validate_feature_specs, validate_interrupt_specs, validate_version_specs)
-from wide_registers import (WIDE_ACCESS, is_wide_register, word_count,
+from wide_registers import (WIDE_ACCESS, is_wide_register, word_count, bus_word, read_bus_assignments,
                             emit_wide_declarations, emit_wide_decode, emit_wide_storage,
                             emit_wide_read_cases, emit_wide_array_read,
                             emit_wide_ram_declarations, emit_wide_ram)
@@ -56,6 +57,7 @@ class Register:
 
 class Field:
     def __init__(self):
+        self.word_slices = ()  # For each mapped address, (bus LSB, width) in packed bit order.
         self.bits = ""
         self.bits_size = ""
         self.name = ""
@@ -268,20 +270,21 @@ RAM_RO_ACCESS = 'RAM_RO'
 RAM_ACCESS_TYPES = {RAM_RW_ACCESS, RAM_RO_ACCESS}
 
 def is_ram_register(reg):
-    return len(reg.fields) == 1 and reg.fields[0].sw_access in RAM_ACCESS_TYPES
+    return bool(reg.fields) and all(field.sw_access == reg.fields[0].sw_access
+                                    for field in reg.fields) and reg.fields[0].sw_access in RAM_ACCESS_TYPES
 
 def is_ram_rw_register(reg):
-    return len(reg.fields) == 1 and reg.fields[0].sw_access == RAM_RW_ACCESS
+    return is_ram_register(reg) and reg.fields[0].sw_access == RAM_RW_ACCESS
 
 def is_ram_ro_register(reg):
-    return len(reg.fields) == 1 and reg.fields[0].sw_access == RAM_RO_ACCESS
+    return is_ram_register(reg) and reg.fields[0].sw_access == RAM_RO_ACCESS
 
 def validate_ram_register(reg):
     ram_fields = [field for field in reg.fields if field.sw_access in RAM_ACCESS_TYPES]
     if not ram_fields:
         return
-    if len(reg.fields) != 1:
-        raise ValueError(f"{ram_fields[0].sw_access} register {reg.reg_name!r} must contain exactly one field")
+    if not is_ram_register(reg):
+        raise ValueError(f"RAM register {reg.reg_name!r} must use the same RAM access for every field")
     if reg.var is None or reg.var_step is None:
         raise ValueError(
             f"{ram_fields[0].sw_access} register {reg.reg_name!r} requires a repeat expression such as 5*0x4"
@@ -324,6 +327,28 @@ def combine_wide_registers(registers):
     """Normalize address-contiguous comb groups before the usual wide-field checks."""
     groups = {}
     for reg in registers:
+        if len(reg.fields) > 1 and is_ram_register(reg):
+            validate_register_bit_ranges(reg)
+            markers = {parse_comb_group(f.info, reg.reg_name) for f in reg.fields}
+            if len(markers) > 1:
+                raise ValueError(f'RAM fields in {reg.reg_name!r} must share one comb group or all omit comb')
+            ordered = sorted(reg.fields, key=lambda f: min(parse_field_bit_range(f.bits)))
+            lanes = tuple((min(parse_field_bit_range(f.bits)), f.bits_size) for f in ordered)
+            if markers == {None}:
+                for field, lane in zip(ordered, lanes):
+                    field.word_slices = ((lane,),)
+                continue
+            for part in ordered:
+                if part.features or part.int_group is not None or part.name in VERSION_FIELD_BITS:
+                    raise ValueError(f'Invalid feature or reserved field in RAM group: {part.name!r}')
+            field = ordered[0]
+            field.name = next(iter(markers))
+            field.word_slices = (lanes,)
+            field.bits_size = sum(size for _, size in lanes)
+            field.bits = f'{field.bits_size - 1}:0'
+            reg.fields = [field]
+            groups.setdefault(field.name, []).append(reg)
+            continue
         for field in reg.fields:
             group = parse_comb_group(field.info)
             if group is None:
@@ -340,7 +365,7 @@ def combine_wide_registers(registers):
         first = members[0]
         field = first.fields[0]
         if len(members) == 1:
-            if not is_wide_register(first):
+            if not is_wide_register(first) and not field.word_slices:
                 raise ValueError(f'comb:{group} requires multiple word slices or an existing wide field')
             continue
 
@@ -349,6 +374,7 @@ def combine_wide_registers(registers):
         width = 0
         defaults = []
         features = set()
+        words = []
         for word, member in enumerate(members):
             part = member.fields[0]
             if int(member.offset, 16) != base + word * 4:
@@ -359,12 +385,17 @@ def combine_wide_registers(registers):
                 raise ValueError(f'comb:{group} Entry must match the lowest address slice or be blank')
 
             size = part.bits_size
-            if size > 32 or (word < len(members) - 1 and size != 32):
-                raise ValueError(f'comb:{group} requires 32 bits per slice except for the last slice (1–32 bits)')
+            if size > 32:
+                raise ValueError(f'comb:{group} slices must fit in a 32-bit word')
             bounds = tuple(int(bit) for bit in str(part.bits).split(':'))
             high, low = bounds[0], bounds[-1]
-            if (high, low) not in {(size - 1, 0), (word * 32 + size - 1, word * 32)}:
-                raise ValueError(f'comb:{group} slice {part.name!r} must use low-aligned word bits or the corresponding full-field bit range')
+            if 0 <= low <= high < 32:
+                bus_low = low
+            elif high == low + size - 1 and low == width:
+                bus_low = 0
+            else:
+                raise ValueError(f'comb:{group} slice {part.name!r} has an invalid bit range')
+            words.append(part.word_slices[0] if part.word_slices else ((bus_low, size),))
             if access not in RAM_ACCESS_TYPES:
                 defaults.append(default_binary_digits(part))
             width += size
@@ -374,6 +405,7 @@ def combine_wide_registers(registers):
         field.bits = f'{width - 1}:0'
         field.bits_size = width
         field.features = frozenset(features)
+        field.word_slices = tuple(words)
         if defaults:
             bits = ''.join(reversed(defaults))
             field.default = f"{width}'h{int(bits, 2):x}" if 'x' not in bits and 'z' not in bits else f"{width}'b{bits}"
@@ -670,6 +702,7 @@ def parse_excel(filename, parallel=False, module_name_override=None, name_type='
                     for field in reg.fields:
                         new_field = Field()
                         new_field.bits = field.bits
+                        new_field.word_slices = field.word_slices
                         new_field.bits_size = field.bits_size
                         new_field.name = f"{reg.var}{i}_{field.name}"
                         new_field.sw_access = field.sw_access
@@ -750,11 +783,13 @@ def emit_extended_storage(code, reg, field, addr_width, write_allowed, test_fiel
         code.append('        // An effective software write takes priority over hardware increment')
         code.append(f'        if (({enable}) && (|msk[{field.bits}]))')
         code.append(f'            {value} <= {merged};')
-        increment = f'{field.name}_hw_inc{suffix}'
+        step = f'{field.name}_hw_inc_val{suffix}'
+        next_value = f'{value} + {step}'
         if field.sw_access == 'CNT':
-            increment += f' && !(&{value})'
-        code.append(f'        else if ({increment})')
-        code.append(f"            {value} <= {value} + {field.bits_size}'d1;")
+            # The unsigned complement is the remaining distance to saturation.
+            next_value = f"({step} > ~{value}) ? {{{field.bits_size}{{1'b1}}}} : ({next_value})"
+        code.append(f'        else if ({field.name}_hw_inc{suffix})')
+        code.append(f'            {value} <= {next_value};')
     code.append('    end')
     code.append('end')
     if reg.var is not None:
@@ -818,6 +853,20 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
     """Render the module and its instance header from the same port list."""
     now = datetime.now()
     code = []
+    # Address validation uses the original register. Each independent RAM field
+    # then uses the ordinary one-port emitter with its own bus bit mapping.
+    ports = []
+    independent = set()
+    for reg in registers:
+        if is_ram_register(reg) and len(reg.fields) > 1:
+            for field in reg.fields:
+                port = copy(reg)
+                port.fields = [field]
+                ports.append(port)
+                independent.add(field.name)
+        else:
+            ports.append(reg)
+    registers = ports
     
     _addr_width = int(module_info.get('addr_width', '12'))
     cfg_interface = str(module_info.get('cfg_interface', 'regbus')).strip().lower()
@@ -844,7 +893,7 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
     if interrupt_groups or any(field.sw_access in EXTENDED_ACCESS for reg in registers for field in reg.fields):
         generated_names = {members['EVENT'][0] + '_irq' for members in interrupt_groups.values()}
         suffixes = {'EVENT': ('hw_set',), 'ONE_SHOT': ('hw_clr',),
-                    'CNT': ('hw_inc',), 'RCNT': ('hw_inc',),
+                    'CNT': ('hw_inc', 'hw_inc_val'), 'RCNT': ('hw_inc', 'hw_inc_val'),
                     'RWW': ('hw_en', 'hw_val'),
                     'RC': ('hw_en', 'hw_val'), 'RCI': ('hw_clc',)}
         for reg in registers:
@@ -945,6 +994,8 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
                     suffix = {'EVENT': 'hw_set', 'ONE_SHOT': 'hw_clr', 'CNT': 'hw_inc', 'RCNT': 'hw_inc'}[field.sw_access]
                     hw_width = 1 if field.sw_access in ('CNT', 'RCNT') else field.bits_size
                     code.append(format_array_port('input', '', hw_width, f'{field.name}_{suffix}', reg.var_val, pack_array, packed_range_width))
+                    if field.sw_access in ('CNT', 'RCNT'):
+                        code.append(format_array_port('input', '', field.bits_size, f'{field.name}_hw_inc_val', reg.var_val, pack_array, packed_range_width))
                     code.append(format_array_port('output', 'reg', field.bits_size, field.name, reg.var_val, pack_array, packed_range_width))
                 elif field.sw_access == "RCI":
                     code.append(format_array_port("output", "reg", 1, f"{field.name}_hw_clc", reg.var_val, pack_array, packed_range_width))
@@ -974,6 +1025,8 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
                     width = f'[{field.bits_size-1:02}:0]' if field.bits_size > 1 else ''
                     hw_width = '' if field.sw_access in ('CNT', 'RCNT') else width
                     code.append(f'input       {hw_width:<6}  {field.name}_{suffix},')
+                    if field.sw_access in ('CNT', 'RCNT'):
+                        code.append(f'input       {width:<6}  {field.name}_hw_inc_val,')
                     code.append(f'output reg  {width:<6}  {field.name},')
                 elif field.sw_access in ("RO", "RCI"):
                     if field.sw_access == "RCI":
@@ -1075,7 +1128,10 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
         code.append(f"wire           {field.name}_sel;")
         if not table_pending:
             code.append(f"reg            {field.name}_sel_d;")
-        code.append(f"wire [31:0]    {field.name}_rdata_final;")
+        code.append(f"reg  [31:0]    {field.name}_rdata_final;")
+        if table_pending and field.name in independent:
+            code.append(f"reg            {field.name}_done;")
+            code.append(f"reg [{field.bits_size-1}:0] {field.name}_saved_rdata;")
     
     # Address decode wires
     for reg in registers:
@@ -1358,13 +1414,16 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
             f"(((reg_addr - {_addr_width}'h{reg.offset}) & {_addr_width}'h{ram_step_mask:x}) == {_addr_width}'h0);"
         )
         ram_wr_en = '(wr_en & autoreg_write_allowed)' if lock_field else 'wr_en'
+        split_pending = table_pending and field.name in independent
         if table_pending:
             request = f"{field.name}_sel & table_rd_en"
             if field.sw_access == RAM_RW_ACCESS:
                 request = f"{field.name}_sel & (table_rd_en | {ram_wr_en})"
+            if split_pending:
+                request += f' & ~{field.name}_done'
             code.append(f"assign {field.name}_en    = {request};")
             if field.sw_access == RAM_RW_ACCESS:
-                code.append(f"assign {field.name}_we    = {field.name}_sel & {ram_wr_en};")
+                code.append(f"assign {field.name}_we    = {field.name}_en & pwrite;")
         elif field.sw_access == RAM_RW_ACCESS:
             code.append(f"assign {field.name}_en    = {field.name}_sel  & ({ram_wr_en} | rd_en);")
             code.append(f"assign {field.name}_we    = {field.name}_sel  & {ram_wr_en};")
@@ -1372,8 +1431,8 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
             code.append(f"assign {field.name}_en    = {field.name}_sel  & rd_en;")
         code.append(f"assign {field.name}_addr  = (reg_addr - {_addr_width}'h{reg.offset}) >> {ram_step.bit_length() - 1};")
         if field.sw_access == RAM_RW_ACCESS:
-            code.append(f"assign {field.name}_wdata = wr_data[{field.bits_size-1}:0];")
-            code.append(f"assign {field.name}_wmask = msk[{field.bits_size-1}:0];")
+            code.append(f"assign {field.name}_wdata = {bus_word('wr_data', field, 0)};")
+            code.append(f"assign {field.name}_wmask = {bus_word('msk', field, 0)};")
         code.append("")
         if not table_pending:
             code.append("always @(posedge clk or negedge rst_n) begin")
@@ -1382,19 +1441,25 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
             code.append("    else")
             code.append(f"        {field.name}_sel_d <= rd_en & {field.name}_sel;")
             code.append("end")
-        if field.bits_size == 32:
-            rdata_expr = f"{field.name}_rdata[31:0]"
-        else:
-            zero_extend = f"{{{32 - field.bits_size}{{1'b0}}}}"
-            rdata_expr = f"{{{zero_extend}, {field.name}_rdata[{field.bits_size-1}:0]}}"
+        source = field.name + '_rdata'
+        if split_pending:
+            name = field.name
+            code.extend(['always @(posedge clk or negedge rst_n) begin', '    if (!rst_n)',
+                         f"        {name}_done <= 1'b0;", '    else if (!psel || !penable || pready)',
+                         f"        {name}_done <= 1'b0;", f'    else if ({name}_en && {name}_ready)',
+                         f"        {name}_done <= 1'b1;", 'end',
+                         'always @(posedge clk)', f'    if (penable && !pwrite && {name}_en && {name}_ready)',
+                         f'        {name}_saved_rdata <= {source};'])
+            source = name + '_response'
+            code.append(f'wire [{field.bits_size-1}:0] {source} = {name}_done ? {name}_saved_rdata : {name}_rdata;')
         if table_pending:
-            read_select = f"{field.name}_en"
-            if field.sw_access == RAM_RW_ACCESS:
-                read_select += " & ~pwrite"
+            read_select = f"{field.name}_sel & table_rd_en"
         else:
             read_select = f"{field.name}_sel_d"
-        read_mask = '{32{' + read_select + '}}'
-        code.append(f"assign {field.name}_rdata_final = ({read_mask} & {rdata_expr});")
+        target = field.name + '_rdata_final'
+        code.extend(['always @(*) begin', f"    {target} = 32'h0;", f'    if ({read_select}) begin'])
+        code.extend('        ' + line for line in read_bus_assignments(target, source, field, 0))
+        code.extend(['    end', 'end'])
         code.append("")
     # Read data logic
     code.append("//============================================================================")
@@ -1469,6 +1534,16 @@ def generate_verilog_with_instance(module_info, registers, filename, pack_array=
     return "\n".join(code), instance_header
 
 
+def resolve_verilog_path(output_file, module_name):
+    default_name = f'{module_name}.v'
+    if not output_file:
+        return default_name
+    if os.path.isdir(output_file) or (not os.path.exists(output_file)
+                                      and not output_file.lower().endswith(('.v', '.sv'))):
+        return os.path.join(output_file, default_name)
+    return output_file
+
+
 def write_verilog_files(module_info, registers, output_file, pack_array=False, table_pending=False):
     """Write matching RTL and instance header beside one another."""
     output_base = os.path.splitext(output_file)[0]
@@ -1491,7 +1566,7 @@ def write_verilog_files(module_info, registers, output_file, pack_array=False, t
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Generate Verilog registers from Excel')
     parser.add_argument('input', help='Input Excel file')
-    parser.add_argument('-o', '--output', help='Output path or file. Can be a directory path (generates module_name.v) or complete file path')
+    parser.add_argument('-o', '--output', help='Output .v or .sv file, or directory (default: <module>.v)')
     parser.add_argument('-p', '--parallel', action='store_true', help='Enable parrllel implement for loop. Default by array implement')
     parser.add_argument('--name_type', choices=NAME_TYPES, default='field',
                         help='Field naming: field (default) or reg_field (register name + field name)')
@@ -1507,28 +1582,11 @@ if __name__ == "__main__":
         print(f'\033[31mError: {error}\033[0m', file=sys.stderr)
         sys.exit(1)
     
-    # Handle output path/file logic
-    if args.output:
-        output_path = args.output
-        
-        # Check if output_path is a directory or a file
-        if os.path.isdir(output_path) or (not os.path.exists(output_path) and not output_path.endswith('.v')):
-            # It's a directory path (existing or new directory without .v extension)
-            output_dir = output_path
-            output_file = os.path.join(output_dir, f"{module_info['module']}.v")
-        else:
-            # It's a complete file path
-            output_dir = os.path.dirname(output_path)
-            output_file = output_path
-        
-        # Create directory if it doesn't exist
-        if output_dir and not os.path.exists(output_dir):
-            os.makedirs(output_dir)
-    else:
-        # Default: generate in current directory
-        output_file = f"{module_info['module']}.v"
-    
+    output_file = resolve_verilog_path(args.output, module_info['module'])
     try:
+        output_dir = os.path.dirname(output_file)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
         instance_file = write_verilog_files(module_info, registers, output_file,
                                             pack_array=args.pack_array, table_pending=args.table_pending)
     except (ValueError, OSError) as error:

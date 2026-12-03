@@ -8,15 +8,41 @@ SEPARATOR = '//=================================================================
 
 
 def is_wide_register(reg):
-    return any(field.bits_size > 32 for field in reg.fields)
+    return any(field.bits_size > 32 or len(field.word_slices) > 1 for field in reg.fields)
 
 
 def word_count(reg):
-    return (reg.fields[0].bits_size + 31) // 32
+    field = reg.fields[0]
+    return len(field.word_slices) or (field.bits_size + 31) // 32
+
+
+def word_lanes(field, word):
+    if field.word_slices:
+        return field.word_slices[word]
+    return ((0, min(32, field.bits_size - word * 32)),)
 
 
 def word_width(reg, word):
-    return min(32, reg.fields[0].bits_size - word * 32)
+    return sum(size for _, size in word_lanes(reg.fields[0], word))
+
+
+def word_offset(field, word):
+    if not field.word_slices:
+        return word * 32
+    return sum(size for lanes in field.word_slices[:word] for _, size in lanes)
+
+
+def bus_word(source, field, word):
+    parts = [f'{source}[{low+size-1}:{low}]' for low, size in reversed(word_lanes(field, word))]
+    return parts[0] if len(parts) == 1 else '{' + ', '.join(parts) + '}'
+
+
+def read_bus_assignments(target, source, field, word, shift=False):
+    offset = word_offset(field, word)
+    for low, size in word_lanes(field, word):
+        value = f'({source} >> {offset})' if shift else f'{source}[{offset+size-1}:{offset}]'
+        yield f'{target}[{low+size-1}:{low}] = {value};'
+        offset += size
 
 
 def address_expr(reg, addr_width, word, index=None):
@@ -51,7 +77,8 @@ def declare(code, kind, width, name, depth=None):
 
 
 def default_slice(field, word):
-    width = min(32, field.bits_size - word * 32)
+    width = sum(size for _, size in word_lanes(field, word))
+    offset = word_offset(field, word)
     value = str(field.default).strip()
     if value in ("'0", "'1"):
         number = 0 if value == "'0" else (1 << field.bits_size) - 1
@@ -60,8 +87,8 @@ def default_slice(field, word):
         try:
             number = int(match[2].replace('_', ''), {'b': 2, 'd': 10, 'h': 16, 'o': 8}[match[1].lower()]) if match else int(value, 0)
         except ValueError:
-            return f'({value} >> {word * 32})'
-    return f"{width}'h{(number >> (word * 32)) & ((1 << width) - 1):x}"
+            return f'({value} >> {offset})'
+    return f"{width}'h{(number >> offset) & ((1 << width) - 1):x}"
 
 
 def emit_wide_declarations(code, reg):
@@ -70,7 +97,7 @@ def emit_wide_declarations(code, reg):
         for word in range(word_count(reg)):
             declare(code, 'wire', 1, f'wr_en_{reg.reg_name}_{word}', reg.var_val)
         for word in range(word_count(reg) - 1):
-            declare(code, 'reg', 32, f'{field.name}_{word}', reg.var_val)
+            declare(code, 'reg', word_width(reg, word), f'{field.name}_{word}', reg.var_val)
     else:
         declare(code, 'reg', field.bits_size, f'{field.name}_rd_shadow', reg.var_val)
     if reg.var is not None:
@@ -97,7 +124,7 @@ def emit_wide_storage(code, reg, addr_width, write_allowed):
     field = reg.fields[0]
     width = field.bits_size
     last = word_count(reg) - 1
-    high_width = word_width(reg, last)
+    high_low = word_offset(field, last)
     suffix = '[i]' if reg.var is not None else ''
     value = field.name + suffix
     shadow = field.name + '_rd_shadow' + suffix
@@ -107,14 +134,16 @@ def emit_wide_storage(code, reg, addr_width, write_allowed):
         code.extend(['generate', f'    for(i = 0; i <= {reg.var_val}; i = i + 1) begin: wr_field_{field.name}'])
     start = len(code)
     parity = 'PARITY_GEN' in field.features
-    high = f'({value}[{width-1}:{last*32}] & ~msk[{high_width-1}:0]) | (wr_data[{high_width-1}:0] & msk[{high_width-1}:0])'
-    lows = ', '.join(f'{field.name}_{word}{suffix}[31:0]' for word in reversed(range(last)))
+    mask = bus_word('msk', field, last)
+    data = bus_word('wr_data', field, last)
+    high = f'({value}[{width-1}:{high_low}] & ~{mask}) | ({data} & {mask})'
+    lows = ', '.join(f'{field.name}_{word}{suffix}' for word in reversed(range(last)))
     if parity:
         code.append(f'assign {field.name}_next{suffix} = {{{high}, {lows}}};')
     code.append('always @(posedge clk or negedge rst_n) begin')
     if field.sw_access == 'RW':
         code.append('    if (!rst_n) begin')
-        assignments = [(f'{field.name}_{word}{suffix}[31:0]', default_slice(field, word)) for word in range(last)]
+        assignments = [(f'{field.name}_{word}{suffix}', default_slice(field, word)) for word in range(last)]
         assignments.append((f'{value}[{width-1}:0]', str(field.default)))
         if parity:
             assignments.append((f'{field.name}_parity{suffix}', f'^({field.default})'))
@@ -126,14 +155,16 @@ def emit_wide_storage(code, reg, addr_width, write_allowed):
             if write_allowed:
                 enable = f'({enable} & autoreg_write_allowed)'
             if word < last:
-                target = f'{field.name}_{word}{suffix}[31:0]'
+                target = f'{field.name}_{word}{suffix}'
+                mask = bus_word('msk', field, word)
+                data = bus_word('wr_data', field, word)
                 code.append(f"        if ({enable} == 1'b1)")
-                code.append(f'            {target} <= ({target} & ~msk[31:0]) | (wr_data[31:0] & msk[31:0]);')
+                code.append(f'            {target} <= ({target} & ~{mask}) | ({data} & {mask});')
             else:
                 code.append('        // Commit all words only when the highest address is written')
                 code.append(f"        if ({enable} == 1'b1) begin")
-                code.append(f'            {value}[{width-1}:{last*32}] <= {high};')
-                code.append(f'            {value}[{last*32-1}:0] <= {{{lows}}};')
+                code.append(f'            {value}[{width-1}:{high_low}] <= {high};')
+                code.append(f'            {value}[{high_low-1}:0] <= {{{lows}}};')
                 if parity:
                     code.append(f'            {field.name}_parity{suffix} <= ^{field.name}_next{suffix};')
                 code.append('        end')
@@ -157,23 +188,22 @@ def emit_wide_storage(code, reg, addr_width, write_allowed):
     align_assignments(code, section_start)
 
 
-def read_word(reg, word, index=None, pack_array=False):
+def read_word(target, reg, word, index=None, pack_array=False):
     field = reg.fields[0]
     suffix = f'[{index}]' if index is not None else ''
     source = field.name
     if field.sw_access == 'RO' and word > 0:
         source += '_rd_shadow'
     source += suffix
-    if index is not None and pack_array and not (field.sw_access == 'RO' and word > 0):
-        return f'({source} >> {word * 32})'
-    return f'{source}[{word*32+word_width(reg, word)-1}:{word*32}]'
+    shift = index is not None and pack_array and not (field.sw_access == 'RO' and word > 0)
+    return read_bus_assignments(target, source, field, word, shift)
 
 
 def emit_wide_read_cases(code, reg, addr_width):
     for word in range(word_count(reg)):
         address = int(reg.offset, 16) + word * 4
         code.append(f"    {addr_width}'h{address:x}: begin")
-        code.append(f'        rd_data_nxt[{word_width(reg, word)-1}:0] = {read_word(reg, word)};')
+        code.extend('        ' + line for line in read_word('rd_data_nxt', reg, word))
         code.append('    end')
 
 
@@ -183,7 +213,7 @@ def emit_wide_array_read(code, reg, addr_width, pack_array):
                  f'    for(j = 0; j <= {reg.var_val}; j = j + 1) begin:rdata_loop_{reg.reg_name}'])
     for word in range(word_count(reg)):
         code.append(f'        if (reg_addr[{addr_width-1}:0] == {address_expr(reg, addr_width, word, "j")}) begin')
-        code.append(f'            rd_data_nxt_{reg.reg_name}[{word_width(reg, word)-1}:0] = {read_word(reg, word, "j", pack_array)};')
+        code.extend('            ' + line for line in read_word(f'rd_data_nxt_{reg.reg_name}', reg, word, 'j', pack_array))
         code.append('        end')
     code.extend(['    end', 'end', ''])
 
@@ -212,8 +242,8 @@ def emit_wide_ram_declarations(code, reg, addr_width, pending):
         declare(code, 'reg', entry_width, name + '_wr_entry')
         declare(code, 'wire', 1, name + '_wr_commit')
         for word in range(word_count(reg)-1):
-            declare(code, 'reg', 32, f'{name}_{word}')
-            declare(code, 'reg', 32, f'{name}_wmask_{word}')
+            declare(code, 'reg', word_width(reg, word), f'{name}_{word}')
+            declare(code, 'reg', word_width(reg, word), f'{name}_wmask_{word}')
 
 
 def emit_wide_ram(code, reg, addr_width, pending, write_allowed):
@@ -223,7 +253,6 @@ def emit_wide_ram(code, reg, addr_width, pending, write_allowed):
     width = field.bits_size
     count = word_count(reg)
     last = count - 1
-    high_width = word_width(reg, last)
     step = int(reg.var_step, 16)
     entry_width = max(1, reg.var_val.bit_length())
     index_width = max(1, last.bit_length())
@@ -243,8 +272,8 @@ def emit_wide_ram(code, reg, addr_width, pending, write_allowed):
         code.append(f'assign {name}_wr_commit = {name}_sel_{last} & {wr_enable} & {name}_wr_active & ({name}_entry == {name}_wr_entry);')
         code.append(f'assign {name}_en = {name}_rd_start | {name}_wr_commit;')
         code.append(f'assign {name}_we = {name}_wr_commit;')
-        data = [f'wr_data[{high_width-1}:0]'] + [f'{name}_{word}[31:0]' for word in reversed(range(last))]
-        masks = [f'msk[{high_width-1}:0]'] + [f'{name}_wmask_{word}[31:0]' for word in reversed(range(last))]
+        data = [bus_word('wr_data', field, last)] + [f'{name}_{w}' for w in reversed(range(last))]
+        masks = [bus_word('msk', field, last)] + [f'{name}_wmask_{w}' for w in reversed(range(last))]
         code.append(f'assign {name}_wdata = {{{", ".join(data)}}};')
         code.append(f'assign {name}_wmask = {{{", ".join(masks)}}};')
         code.append('')
@@ -252,19 +281,24 @@ def emit_wide_ram(code, reg, addr_width, pending, write_allowed):
         code.extend(['always @(posedge clk or negedge rst_n) begin', '    if (!rst_n) begin',
                      f"        {name}_wr_active <= 1'b0;", f"        {name}_wr_entry <= {entry_width}'h0;"])
         for word in range(last):
-            code.extend([f"        {name}_{word}[31:0] <= 32'h0;", f"        {name}_wmask_{word}[31:0] <= 32'h0;"])
+            size = word_width(reg, word)
+            code.extend([f"        {name}_{word} <= {size}'h0;", f"        {name}_wmask_{word} <= {size}'h0;"])
         code.append('    end else begin')
         code.append('        // The lowest address starts a new entry and clears previous masks')
         code.append(f'        if ({name}_sel_0 & {wr_enable}) begin')
+        mask = bus_word('msk', field, 0)
+        data = bus_word('wr_data', field, 0)
         code.extend([f"            {name}_wr_active <= 1'b1;", f'            {name}_wr_entry <= {name}_entry;',
-                     f'            {name}_0[31:0] <= wr_data[31:0] & msk[31:0];', f'            {name}_wmask_0[31:0] <= msk[31:0];'])
+                     f'            {name}_0 <= {data} & {mask};', f'            {name}_wmask_0 <= {mask};'])
         for word in range(1, last):
-            code.append(f"            {name}_wmask_{word}[31:0] <= 32'h0;")
+            code.append(f"            {name}_wmask_{word} <= {word_width(reg, word)}'h0;")
         code.append('        end')
         for word in range(1, last):
             code.append(f'        if ({name}_sel_{word} & {wr_enable} & {name}_wr_active & ({name}_entry == {name}_wr_entry)) begin')
-            code.append(f'            {name}_{word}[31:0] <= ({name}_{word}[31:0] & ~msk[31:0]) | (wr_data[31:0] & msk[31:0]);')
-            code.append(f'            {name}_wmask_{word}[31:0] <= {name}_wmask_{word}[31:0] | msk[31:0];')
+            mask = bus_word('msk', field, word)
+            data = bus_word('wr_data', field, word)
+            code.append(f'            {name}_{word} <= ({name}_{word} & ~{mask}) | ({data} & {mask});')
+            code.append(f'            {name}_wmask_{word} <= {name}_wmask_{word} | {mask};')
             code.append('        end')
         complete = f'{name}_wr_commit' + (f' & {name}_ready' if pending else '')
         code.extend([f'        if ({complete})', f"            {name}_wr_active <= 1'b0;", '    end', 'end', ''])
@@ -295,13 +329,13 @@ def emit_wide_ram(code, reg, addr_width, pending, write_allowed):
     code.extend(['always @(*) begin', f"    {name}_rdata_final[31:0] = 32'h0;", f'    if ({selected}) begin',
                  f'        case ({word_signal})'])
     for word in range(count):
-        bits = word_width(reg, word)
         code.append(f"        {index_width}'d{word}: begin")
         if word == 0:
-            code.append(f'            {name}_rdata_final[31:0] = {name}_rdata[31:0];')
+            code.extend('            ' + line for line in read_bus_assignments(name+'_rdata_final', name+'_rdata', field, word))
         else:
-            code.append(f'            if ({name}_rd_valid && ({read_entry} == {name}_rd_entry))')
-            code.append(f'                {name}_rdata_final[{bits-1}:0] = {name}_rd_shadow[{word*32+bits-1}:{word*32}];')
+            code.append(f'            if ({name}_rd_valid && ({read_entry} == {name}_rd_entry)) begin')
+            code.extend('                ' + line for line in read_bus_assignments(name+'_rdata_final', name+'_rd_shadow', field, word))
+            code.append('            end')
         code.append('        end')
     code.extend(['        default:', f"            {name}_rdata_final[31:0] = 32'h0;", '        endcase', '    end', 'end', ''])
     align_assignments(code, section_start)

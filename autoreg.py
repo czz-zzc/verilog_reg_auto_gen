@@ -10,7 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from convert_excel import parse_new_format, write_b_format
-from gen_reg import NAME_TYPES, parse_excel, write_verilog_files
+from gen_reg import NAME_TYPES, parse_excel, resolve_verilog_path, write_verilog_files
 from register_versions import prepare_version_update, save_version_update
 
 
@@ -22,13 +22,6 @@ def intermediate_excel_path(input_file, output_file):
             return os.path.join(output_dir, 'mid.xlsx')
     return os.path.join(os.path.dirname(os.path.abspath(input_file)), 'mid.xlsx')
 
-
-def resolve_verilog_path(output_file, module_name):
-    if not output_file:
-        return f'{module_name}.v'
-    if os.path.isdir(output_file) or (not os.path.exists(output_file) and not output_file.endswith('.v')):
-        return os.path.join(output_file, f'{module_name}.v')
-    return output_file
 
 def check_verilog(verilog_file, module_name, pack_array=False):
     """Compile the generated module when Icarus Verilog is available."""
@@ -58,7 +51,7 @@ def main():
         description='Convert an A-format register Excel table and generate Verilog in one command.'
     )
     parser.add_argument('input', help='Input A-format Excel file')
-    parser.add_argument('-o', '--output', help='Output Verilog file or directory')
+    parser.add_argument('-o', '--output', help='Output .v or .sv file, or directory (default: <module>.v)')
     parser.add_argument('--bus_type', choices=['apb', 'regbus'], default='apb',
                         help='Generated configuration interface (default: apb)')
     parser.add_argument('-p', '--parallel', action='store_true',
@@ -79,8 +72,8 @@ def main():
     try:
         module_info, registers = parse_new_format(args.input, bus_type=args.bus_type)
         version_update = prepare_version_update(registers)
-        output_file = resolve_verilog_path(args.output, module_info['module'])
-        intermediate_file = intermediate_excel_path(args.input, output_file)
+        verilog_file = resolve_verilog_path(args.output, module_info['module'])
+        intermediate_file = intermediate_excel_path(args.input, verilog_file)
         intermediate_dir = os.path.dirname(intermediate_file)
         if intermediate_dir:
             os.makedirs(intermediate_dir, exist_ok=True)
@@ -89,11 +82,10 @@ def main():
         b_module_info, b_registers = parse_excel(
             intermediate_file,
             parallel=args.parallel,
-            module_name_override=os.path.splitext(os.path.basename(output_file))[0],
+            module_name_override=os.path.splitext(os.path.basename(verilog_file))[0],
             name_type=args.name_type,
         )
 
-        verilog_file = resolve_verilog_path(args.output, b_module_info['module'])
         verilog_dir = os.path.dirname(verilog_file)
         if verilog_dir:
             os.makedirs(verilog_dir, exist_ok=True)

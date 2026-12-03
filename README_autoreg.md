@@ -12,6 +12,8 @@ python autoreg.py <A表格.xlsx> -o <输出文件>.v
 python autoreg.py test_new.xlsx -o sys_reg.v
 ```
 
+生成 `.sv` 文件可使用 `-o sys_reg.sv`。省略 `-o` 或只指定输出目录时，默认后缀为 `.v`。
+
 默认生成 APB 配置接口。需要 regbus 配置接口时：
 
 ```powershell
