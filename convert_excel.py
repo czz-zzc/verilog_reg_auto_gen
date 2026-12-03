@@ -236,13 +236,16 @@ def parse_new_format(filename, bus_type='apb'):
     if not metadata.get('module'):
         raise ValueError("A table is missing the 'Module' value")
 
+    addr_width = parse_integer(metadata.get('id', 12), 'ID')
+    if addr_width <= 0:
+        raise ValueError('ID must be a positive address width')
     module_info = {
         'module': str(metadata['module']).strip(),
         'owner': 'czz',
-        'size': '64KB',
+        'size': f'{1 << addr_width}B',
         'cfg_interface': bus_type,
         'base_addr': metadata.get('base_addr', "32'h0000"),
-        'addr_width': parse_integer(metadata.get('id', 12), 'ID'),
+        'addr_width': addr_width,
         'data_width': 'data_width',
         'tool_version': 'v0p0',
     }

@@ -28,7 +28,7 @@ python autoreg.py test_new.xlsx -o sys_reg.v --pack_array
 
 生成的 Verilog 文件位于 `-o` 指定的位置，模块名与输出文件名相同。例如 `sys_reg.v` 对应 `module sys_reg`，同目录会生成 `sys_reg_inst.vh`。上层模块内可用 `` `include "sys_reg_inst.vh" `` 引入字段端口的 wire 声明和例化。总线信号由上层提供，详见 [顶层例化](README.md#顶层例化)。
 
-默认使用 Excel 的 `Field Name`。加 `--name_type reg_field`（或 `reg_filed`）后，按 `<Reg Name>_<Field Name>` 命名。例如 `CTRL` 中的 `en` 生成 `CTRL_en`。
+默认使用 Excel 的 `Field Name`。加 `--name_type reg_field`（或 `reg_filed`）后，普通字段按 `<Reg Name>_<Field Name>` 命名，例如 `CTRL_en`。标有 `comb:cfg` 的字段直接使用 `cfg` 作为生成名称。
 
 标准表格应包含两个标量 RO 字段：`rtl_version[31:8]` 和 `reg_version[7:0]`，字段名使用上述小写名称。`rtl_version` 保留 24 bit 输入端口；`reg_version` 无端口，读取返回本次生成使用的表格版本常量。
 

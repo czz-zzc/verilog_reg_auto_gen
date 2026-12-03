@@ -57,6 +57,7 @@ class Register:
 
 class Field:
     def __init__(self):
+        self.comb_group = None
         self.word_slices = ()  # For each mapped address, (bus LSB, width) in packed bit order.
         self.bits = ""
         self.bits_size = ""
@@ -364,6 +365,7 @@ def combine_wide_registers(registers):
         members.sort(key=lambda reg: int(reg.offset, 16))
         first = members[0]
         field = first.fields[0]
+        field.comb_group = group
         if len(members) == 1:
             if not is_wide_register(first) and not field.word_slices:
                 raise ValueError(f'comb:{group} requires multiple word slices or an existing wide field')
@@ -665,7 +667,7 @@ def parse_excel(filename, parallel=False, module_name_override=None, name_type='
                 # The version fields are reserved names used for Excel writeback and readback.
                 if field.name in VERSION_FIELD_BITS:
                     continue
-                name = f'{reg.reg_name}_{field.name}'
+                name = field.comb_group or f'{reg.reg_name}_{field.name}'
                 if name in VERSION_FIELD_BITS:
                     raise ValueError(f'Generated field name {name!r} conflicts with a reserved version field')
                 if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*', name):

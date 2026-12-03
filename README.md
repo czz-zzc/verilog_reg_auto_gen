@@ -53,7 +53,7 @@ python autoreg.py <寄存器描述.xlsx> [-o <文件或目录>] [选项]
 python autoreg.py test_new.xlsx -o sys_reg.v --name_type reg_field
 ```
 
-两部分名称保留表中大小写。新名称用于 RTL 和例化头文件，RAM、硬件更新、中断和偶校验端口从新名称派生。普通数组用 `-p` 展开时仍在最前面加索引，例如 `i0_CTRL_en`。对于 `comb:`，使用最低地址行的寄存器名加组名。版本字段 `rtl_version`、`reg_version` 仍用固定名称。直接从 B 表生成时，`gen_reg.py` 同样接受这个参数。
+两部分名称保留表中大小写。新名称用于 RTL 和例化头文件，RAM、硬件更新、中断和偶校验端口从新名称派生。`reg_field` 模式下，`comb:cfg` 直接使用组名 `cfg`，例如 RAM 读数据端口为 `cfg_rdata`。同地址 RAM 字段都只填 `comb` 时，组名取寄存器名。普通数组用 `-p` 展开时仍加元素索引，例如 `i0_CTRL_en` 或 `i0_cfg`。版本字段 `rtl_version`、`reg_version` 仍用固定名称。直接从 B 表生成时，`gen_reg.py` 同样接受这个参数。
 
 ## Excel 描述规范
 
@@ -66,7 +66,7 @@ python autoreg.py test_new.xlsx -o sys_reg.v --name_type reg_field
 | 名称 | 说明 |
 | --- | --- |
 | `Module` | 模块名；指定输出文件时，以文件名为准。 |
-| `ID` | 总线地址位宽，默认 `12`。 |
+| `ID` | 总线地址位宽，同时决定模块地址空间大小（`2^ID` 字节）。默认 `12`，对应 4 KB。 |
 | `Base Addr` | 基地址说明，默认 `32'h0000`；不参与地址译码。 |
 
 工作簿中应只有一张工作表包含 `Module` 信息及有效寄存器表。表头不区分大小写，各列顺序可调整。
